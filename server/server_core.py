@@ -4851,7 +4851,6 @@ def render_preview(
         "MODEL_CATEGORY": _escape(label),
         "CATEGORY_CLASS": f"category-{_escape(model['category'])}",
         "MODEL_SHORT_DESCRIPTION": _escape(model["short_description"]),
-        "MODEL_DESCRIPTION": _escape(model["full_description"]).replace("\n", "<br>"),
         "MODEL_TAGS": tags_html(model, back_url),
         "MODEL_PARAMETERS": parameters_html(model),
         "MODEL_ATTRIBUTES_SECTION": attributes_section_html(model),

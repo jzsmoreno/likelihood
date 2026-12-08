@@ -15,7 +15,7 @@
   not contain any other double brace sequence.
 
   Available tokens include MODEL_ID, MODEL_TITLE, MODEL_ICON, MODEL_CATEGORY,
-  CATEGORY_CLASS, MODEL_DESCRIPTION, MODEL_TAGS, MODEL_PARAMETERS,
+  CATEGORY_CLASS, MODEL_TAGS, MODEL_PARAMETERS,
   MODEL_ATTRIBUTES_SECTION, MODEL_METHODS, MODEL_RELATED, MODEL_SOURCE,
   MODEL_EXAMPLE, MODEL_IMPORT, MODEL_MODULE, MODEL_FILE, MODEL_SIGNATURE,
   BACK_URL, NOTEBOOK_URL, API_URL, SOURCE_URL, SOURCE_DOWNLOAD_URL and the
@@ -94,10 +94,6 @@
       <div class="side-section">
         <div class="side-title">En esta página</div>
         <nav id="toc" aria-label="Secciones del modelo">
-          <a class="side-link" href="#descripcion" data-section="descripcion">
-            <span class="side-icon" aria-hidden="true">¶</span>
-            <span class="side-label">Descripción</span>
-          </a>
           <a class="side-link" href="#firma" data-section="firma">
             <span class="side-icon" aria-hidden="true">ƒ</span>
             <span class="side-label">Firma</span>
@@ -180,16 +176,6 @@
           <a class="btn btn-ghost" href="{{BACK_URL}}">Volver</a>
         </div>
       </div>
-
-      <section class="panel" id="descripcion">
-        <div class="panel-header">
-          <h2>Descripción</h2>
-          <span class="panel-sub">Docstring del modelo</span>
-        </div>
-        <div class="panel-body">
-          <div class="prose">{{MODEL_DESCRIPTION}}</div>
-        </div>
-      </section>
 
       <section class="panel" id="firma">
         <div class="panel-header">
