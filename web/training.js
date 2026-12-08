@@ -1881,6 +1881,10 @@
               '<div class="meta-item"><span class="meta-label">Estado</span>' +
                 (exists ? '<span class="status-badge status-succeeded"><span class="dot"></span>En disk</span>'
                         : '<span class="status-badge status-failed"><span class="dot"></span>Perdido</span>') + '</div>' +
+              '<div class="meta-item"><span class="meta-label">Modelo</span><span class="meta-value">' +
+                esc(artifact.model_name || artifact.model_id || '—') + '</span></div>' +
+              '<div class="meta-item"><span class="meta-label">Creado</span><span class="meta-value">' +
+                esc(artifact.created_at ? isoDate(artifact.created_at) : '—') + '</span></div>' +
               (artifact.series_scaling
                 ? '<div class="meta-item"><span class="meta-label">Escalado de series</span>' +
                   '<span class="meta-value">' + esc(artifact.series_scaling) + '</span></div>'

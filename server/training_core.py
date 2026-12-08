@@ -215,9 +215,22 @@ def new_job_id() -> str:
     return f"trj-{uuid.uuid4().hex[:12]}"
 
 
-def new_artifact_id() -> str:
-    """Generate the unique identifier of one model artifact."""
-    return f"art-{uuid.uuid4().hex[:12]}"
+def new_artifact_id(model_type: Optional[str] = None) -> str:
+    """Generate the unique identifier of one model artifact.
+
+    When a model type is known the identifier embeds it together with the
+    UTC timestamp (``art-LinearRegression-20250612-143022-ab12``) so the
+    folder name is self-describing on disk; otherwise it falls back to the
+    bare random form.  The model type is sanitised to characters that are
+    safe inside a URL path and a folder name.
+    """
+    suffix = uuid.uuid4().hex[:4]
+    slug = "".join(ch if ch.isalnum() or ch in "-_" else "" for ch in str(model_type or ""))
+    slug = slug.strip("-_")[:40]
+    if not slug:
+        return f"art-{uuid.uuid4().hex[:12]}"
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    return f"art-{slug}-{stamp}-{suffix}"
 
 
 def artifact_path(artifact_id: str, directory: Optional[Path] = None) -> Path:
@@ -1374,7 +1387,7 @@ class TrainingStore:
                 }
             )
             if kind == "fit":
-                aid = new_artifact_id()
+                aid = new_artifact_id(model.get("id") or "")
                 job["artifact"] = {
                     "artifact_id": aid,
                     "path": str(artifact_path(aid, self.directory)),
@@ -2755,7 +2768,9 @@ class TrainingStore:
             fit_arguments["weights"] = False
 
         existing_artifact = dict(job.get("artifact") or {})
-        artifact_id = str(existing_artifact.get("artifact_id") or new_artifact_id())
+        artifact_id = str(
+            existing_artifact.get("artifact_id") or new_artifact_id(job.get("model_id") or "")
+        )
         artifact_dir = Path(
             str(existing_artifact.get("path") or artifact_path(artifact_id, self.directory))
         )
