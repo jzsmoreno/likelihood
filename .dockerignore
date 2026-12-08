@@ -24,6 +24,9 @@ dist
 docs
 data
 tests
+examples
+fix_docstrings.py
+*.png
 
 # Local configuration, secrets and logs
 .env

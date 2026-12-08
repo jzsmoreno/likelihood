@@ -3,6 +3,7 @@
 #   docker compose -f deploy/docker-compose.yml up --build            # http://localhost:8000
 #   LM_API_TOKEN=secret docker compose -f deploy/docker-compose.yml up --build
 #   LM_PORT=9000 docker compose -f deploy/docker-compose.yml up       # container and published port
+#   LM_PUBLISHED_PORT=9000 LM_PORT=8000 docker compose -f deploy/docker-compose.yml up  # host port != container port
 #   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.gpu.yml up --build   # NVIDIA GPU
 #
 # Every value can also be exported in the shell or written to a `.env` file next

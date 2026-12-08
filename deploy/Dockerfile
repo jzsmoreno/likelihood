@@ -38,7 +38,6 @@ ARG INSTALL_CUDA=false
 # libnvidia-ml.so, ...) inside the container.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HOME=/home/likelihood \
     PYTHONPATH=/app/server \
@@ -56,25 +55,36 @@ RUN apt-get update \
 WORKDIR /app
 
 # Dependencies first: this layer is reused while only the sources change.
-# `requirements.txt` is the project's single dependency list, so installing it
-# verbatim keeps the image in sync with `setup.py` exactly as
-# `pip install "likelihood[server]"` would (it also carries the lint tooling).
+# `requirements.txt` is the project's single dependency list; the lint/dev
+# tooling it also carries (black, ruff, flake8, mypy, isort, pydocstyle,
+# types-*) is filtered out because the server never needs it at runtime.
 COPY requirements.txt ./
-RUN python -m pip install --upgrade pip \
-    && python -m pip install -r requirements.txt \
+# BuildKit cache: the pip download cache survives rebuilds, so re-running the
+# build after a requirements change does not re-download every wheel.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install --upgrade pip \
+    && grep -vE '^(black|mypy|flake8|isort|pydocstyle|ruff|types-)' requirements.txt > /tmp/requirements-runtime.txt \
+    && python -m pip install -r /tmp/requirements-runtime.txt \
     && python -m pip install "fastapi>=0.110" "uvicorn[standard]>=0.27" \
     && if [ "${INSTALL_FULL_EXTRAS}" = "true" ]; then \
         if [ "${INSTALL_CUDA}" = "true" ]; then \
             python -m pip install "tensorflow[and-cuda]>=2.16"; \
+            python -m pip install \
+                "networkx" \
+                "pyvis" \
+                "keras-tuner" \
+                "scikit-learn" \
+                "torch"; \
         else \
             python -m pip install "tensorflow>=2.15.0"; \
+            python -m pip install \
+                "networkx" \
+                "pyvis" \
+                "keras-tuner" \
+                "scikit-learn"; \
+            python -m pip install "torch" \
+                --index-url https://download.pytorch.org/whl/cpu; \
         fi \
-        && python -m pip install \
-            "networkx" \
-            "pyvis" \
-            "keras-tuner" \
-            "scikit-learn" \
-            "torch"; \
     fi
 
 # Unprivileged account: the catalog only reads the sources and the playground

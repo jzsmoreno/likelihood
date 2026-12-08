@@ -18,6 +18,9 @@ services:
   catalog:
     build:
       args:
+        # tensorflow, torch, keras-tuner, scikit-learn, pyvis (CPU torch wheels
+        # unless INSTALL_CUDA below is true).
+        INSTALL_FULL_EXTRAS: "true"
         INSTALL_CUDA: "true"
     environment:
       # The NVIDIA runtime mounts the host driver libraries exposed by these.
