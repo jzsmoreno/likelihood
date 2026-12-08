@@ -24,7 +24,6 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 import pandas as pd
-
 import server_core as core
 
 #: Maximum size of one uploaded or downloaded dataset.

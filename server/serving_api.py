@@ -10,14 +10,13 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Depends, Query, Request
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
-
 import monitoring_core
 import server_core as core
 import serving_core
+from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi.responses import JSONResponse
 from model_catalog import find_model
+from pydantic import BaseModel, ConfigDict, Field
 
 #: Tags used by the OpenAPI document.
 SERVING_TAG = "serving"

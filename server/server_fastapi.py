@@ -117,13 +117,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import RedirectResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
-from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.middleware.gzip import GZipMiddleware
-
 import notebook_generator
 import server_core as core
 import serving_api
@@ -131,6 +124,9 @@ import serving_core
 import training_api
 import training_core
 import training_datasets
+from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import RedirectResponse, Response
 from model_catalog import (
     category_index,
     facet_counts,
@@ -142,6 +138,9 @@ from model_catalog import (
     search_models,
     summarize,
 )
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
 
 LOGGER = logging.getLogger("likelihood.server.fastapi")
 
@@ -188,6 +187,8 @@ class ServerSettings:
         if package_dir is not None:
             self.store.load()
         self.catalog: List[Dict[str, Any]] = self.store.catalog
+        self._index: Dict[str, Dict[str, Any]] = {}
+        self.reindex()
         self.metrics = core.Metrics()
         self.rate_limiter = core.RateLimiter(core.RATE_LIMIT)
         self.jobs = core.JobQueue()
@@ -212,9 +213,27 @@ class ServerSettings:
         if not self.store.refresh():
             return
         self.catalog = self.store.catalog
+        self.reindex()
         LOGGER.info(
             "Catálogo recargado desde %s: %d modelos", self.store.package_dir, len(self.catalog)
         )
+
+    def reindex(self) -> None:
+        """Rebuild the id lookup used by :meth:`lookup_model`."""
+        self._index = {model["id"]: model for model in self.catalog}
+
+    def lookup_model(self, model_id: str) -> Optional[Dict[str, Any]]:
+        """O(1) model lookup with a case-insensitive fallback (``None`` when missing).
+
+        An explicitly injected catalog (tests, ``--package-dir``) can replace
+        ``self.catalog`` without calling :meth:`reindex`, so a miss on the index
+        falls back to the linear :func:`find_model` scan.
+        """
+        model_id = (model_id or "").strip()
+        model = self._index.get(model_id)
+        if model is None:
+            model = find_model(self.catalog, model_id)
+        return model
 
     def preview_template(self) -> str:
         """Load the preview template , loaded lazily and cached per app."""
@@ -568,7 +587,7 @@ def query_dict(request: Request) -> Dict[str, List[str]]:
 
 def model_or_404(settings: ServerSettings, model_id: str) -> Dict[str, Any]:
     """Resolve ``model_id`` of a path (``404`` when missing)."""
-    model = find_model(settings.catalog, (model_id or "").strip())
+    model = settings.lookup_model(model_id)
     if model is None:
         raise core.ModelNotFound(f'Modelo no encontrado: "{model_id}"')
     return model
@@ -579,7 +598,7 @@ def find_payload_model(settings: ServerSettings, data: Dict[str, Any]) -> Dict[s
     model_id = str(data.get("model_id") or data.get("id") or "").strip()
     if not model_id:
         raise core.ValidationError("El campo 'model_id' es obligatorio")
-    model = find_model(settings.catalog, model_id)
+    model = settings.lookup_model(model_id)
     if model is None:
         raise core.ModelNotFound(f'Modelo no encontrado: "{model_id}"')
     return model
@@ -688,12 +707,16 @@ def search_payload(
     tags: Sequence[str],
     limit: int,
     deprecated: bool = False,
+    category: str = "",
 ) -> Dict[str, Any]:
     """Search results plus the category/tag facets of the same query."""
     matches = search_models(settings.catalog, term, tags)
+    base = search_models(settings.catalog, term)
+    if category:
+        matches = filter_by_category(matches, category)
+        base = filter_by_category(base, category)
     # The facets are computed *before* the tag filter, so the counters tell how
     # many models each tag would keep.
-    base = search_models(settings.catalog, term)
     selected = matches[:limit] if limit > 0 else matches
     return {
         "success": True,
@@ -731,16 +754,31 @@ def fresh_enough(modified_since: str, mtime: float) -> bool:
     return int(mtime) <= parsed.timestamp()
 
 
+#: Cached static assets: path -> (mtime_ns, size, body, etag).  The number of
+#: assets is bounded (the ``web`` directory), so an unbounded cache is safe.
+_ASSET_CACHE: Dict[str, Tuple[int, int, bytes, str]] = {}
+
+
 def serve_asset(asset: Path, request: Request) -> Response:
     """Serve one static asset with ``ETag`` and ``Last-Modified``."""
     try:
-        body = asset.read_bytes()
         stat = asset.stat()
     except OSError as exc:
         LOGGER.warning("Cannot read asset %s: %s", asset, exc)
         return html_error(404, "No encontrado", f'No se pudo leer "{asset.name}".')
+    cache_key = str(asset)
+    cached = _ASSET_CACHE.get(cache_key)
+    if cached and cached[0] == stat.st_mtime_ns and cached[1] == len(cached[2]):
+        body, etag = cached[2], cached[3]
+    else:
+        try:
+            body = asset.read_bytes()
+        except OSError as exc:
+            LOGGER.warning("Cannot read asset %s: %s", asset, exc)
+            return html_error(404, "No encontrado", f'No se pudo leer "{asset.name}".')
+        etag = f'"{stat.st_mtime_ns:x}-{len(body):x}"'
+        _ASSET_CACHE[cache_key] = (stat.st_mtime_ns, len(body), body, etag)
     content_type = core.content_type_for(asset)
-    etag = f'"{stat.st_mtime_ns:x}-{len(body):x}"'
     headers = {
         "Cache-Control": core.STATIC_CACHE_CONTROL,
         "ETag": etag,
@@ -981,6 +1019,7 @@ def build_router() -> APIRouter:
                 "has_more": has_more,
                 "next": next_url,
                 "categories": category_index(settings.catalog),
+                "tag_facets": facet_counts(models)["tags"],
                 "models": [core.model_brief(model) for model in page],
             },
             cache_key,
@@ -996,7 +1035,11 @@ def build_router() -> APIRouter:
             raise core.ValidationError("El parámetro 'q' es obligatorio")
         limit, _ = pagination({**query, "limit": query.get("limit") or ["10"]})
         tags = query.get("tags") or []
-        return json_response(200, search_payload(settings, term, tags, limit=limit or 10))
+        category = (query.get("category") or [""])[0].strip()
+        return json_response(
+            200,
+            search_payload(settings, term, tags, limit=limit or 10, category=category),
+        )
 
     @router.post("/api/search", tags=["models"], deprecated=True)
     def search_alias(
@@ -1629,7 +1672,7 @@ def build_router() -> APIRouter:
         model_id = str(data.get("model_id") or data.get("id") or "").strip()
         if not model_id:
             raise core.ValidationError("El campo 'model_id' es obligatorio")
-        model = find_model(settings.catalog, model_id)
+        model = settings.lookup_model(model_id)
         if model is None:
             raise core.ModelNotFound(f'Modelo no encontrado: "{model_id}"')
         parameters = notebook_parameters(settings, data)
@@ -1759,7 +1802,7 @@ def build_router() -> APIRouter:
         parts = [part for part in remainder.split("/") if part]
         if not parts:
             return html_error(400, "Petición inválida", "Falta el identificador del modelo.")
-        model = find_model(settings.catalog, parts[-1])
+        model = settings.lookup_model(parts[-1])
         if model is None:
             return html_error(
                 404, "Modelo no encontrado", f'No existe ningún modelo con el id "{parts[-1]}".'

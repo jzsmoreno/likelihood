@@ -10,6 +10,8 @@
 (function () {
   var API = '/api';
   var SEARCH_DELAY = 140;
+  var PAGE_SIZE = 50;        // rows rendered before the "load more" button
+  var SERVER_PAGE = 200;     // models requested per server page (MAX_PAGE_SIZE)
 
   /* Natural direction of every sort criterion; the arrow button flips it. */
   var SORTS = {
@@ -38,7 +40,11 @@
     trigger: null,       // element that opened the drawer (focus returns to it)
     health: null,        // last /api/health payload
     healthChecked: false,// whether /api/health already answered
-    loaded: false
+    loaded: false,
+    visibleCount: PAGE_SIZE,// rows currently rendered (grows on "load more")
+    hasMore: false,      // server still has models beyond the loaded pages
+    next: null,          // ``next`` URL of the last /api/models response
+    loadingMore: false
   };
 
   var dom = {};
@@ -178,7 +184,7 @@
 
   function loadCatalog() {
     dom.results.setAttribute('aria-busy', 'true');
-    window.fetch(API + '/models')
+    window.fetch(API + '/models?limit=' + SERVER_PAGE)
       .then(function (response) {
         if (!response.ok) throw new Error('HTTP ' + response.status);
         return response.json();
@@ -188,6 +194,9 @@
         state.models = data.models;
         state.categories = data.categories || [];
         state.total = typeof data.total === 'number' ? data.total : state.models.length;
+        state.visibleCount = PAGE_SIZE;
+        state.hasMore = Boolean(data.has_more);
+        state.next = data.next || null;
         state.loaded = true;
         renderStats();
         renderSidebar();
@@ -475,6 +484,7 @@
   }
 
   function applyFilters() {
+    state.visibleCount = PAGE_SIZE;
     var list = visibleModels();
     renderResults(list);
     renderResultBar(list.length);
@@ -596,7 +606,56 @@
       renderEmpty();
       return;
     }
-    dom.results.innerHTML = state.view === 'cards' ? renderCards(list) : renderTable(list);
+    var shown = list.slice(0, state.visibleCount);
+    var html = state.view === 'cards' ? renderCards(shown) : renderTable(shown);
+    var remaining = list.length - shown.length;
+    if (remaining > 0 || state.hasMore) {
+      html += '<div class="load-more"><button class="btn btn-secondary"' +
+        ' type="button" data-action="load-more">' +
+        (remaining > 0
+          ? 'Cargar más (' + remaining + ' restantes)'
+          : 'Cargar los modelos restantes del servidor') +
+        '</button></div>';
+    }
+    dom.results.innerHTML = html;
+  }
+
+  /* Show another page of results: fetch the next server page when the loaded
+     models are exhausted, otherwise reveal more of the already loaded ones. */
+  function loadMoreResults() {
+    if (state.loadingMore) return;
+    if (state.hasMore && state.next) {
+      state.loadingMore = true;
+      window.fetch(state.next)
+        .then(function (response) {
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          return response.json();
+        })
+        .then(function (data) {
+          var known = {};
+          state.models.forEach(function (model) { known[model.id] = true; });
+          each(data.models, function (model) {
+            if (model && model.id && !known[model.id]) {
+              state.models.push(model);
+              known[model.id] = true;
+            }
+          });
+          state.total = typeof data.total === 'number' ? data.total : state.total;
+          state.hasMore = Boolean(data.has_more);
+          state.next = data.next || null;
+          state.visibleCount += PAGE_SIZE;
+        })
+        .catch(function (error) {
+          toast('No se pudo cargar más: ' + (error && error.message ? error.message : ''), true);
+        })
+        .then(function () {
+          state.loadingMore = false;
+          applyFilters();
+        });
+      return;
+    }
+    state.visibleCount += PAGE_SIZE;
+    applyFilters();
   }
 
   var SORT_LABELS = {
@@ -1309,6 +1368,10 @@
     }
     if (closest(target, '[data-action="reset"]')) {
       resetFilters();
+      return;
+    }
+    if (closest(target, '[data-action="load-more"]')) {
+      loadMoreResults();
       return;
     }
     var infoTrigger = closest(target, '[data-info]');

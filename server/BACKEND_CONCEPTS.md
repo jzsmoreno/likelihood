@@ -151,6 +151,16 @@ A dictionary maps category names to human-friendly labels (Spanish). `DEFAULT_CA
 - **Stability.** The catalogue never crashes because a model class has a syntax error at import time but valid AST.
 - **Determinism.** The same source files always produce the same catalogue, regardless of environment.
 
+### Catalog Build Caching
+
+A full catalogue build re-parses every source file, which is expensive when the server refreshes on each TTL tick. Three caches keep the cost proportional to the number of files that actually changed:
+
+- **`_parse_source(path)`** — an `@lru_cache(maxsize=1024)` wrapper around `ast.parse`, shared by the module collector (`_collect_module`) and the class index builder. Parsing one file twice (once to collect module-level classes, once to index methods) hits the cache on the second call.
+- **`_source_lines_cached(path, mtime_ns)`** — the source line lists used for `/api/models/<id>/source` are cached and keyed on `(path, mtime_ns)`. `os.stat(...).st_mtime_ns` invalidates the entry automatically when the file is edited.
+- **`_haystack(model)`** — the lowercase search string used by `search_payload` is computed **once** per model during `build_catalog()` and stored as `model["_haystack"]`. `search_payload` no longer re-serialises every model on every query.
+
+`model_payload()` pops `_haystack` before serialising, so the internal search index never leaks into API responses.
+
 ---
 
 ## 3. Core Domain Layer (`server_core.py`)
@@ -163,6 +173,7 @@ This is the largest file (4,931 lines) and the shared foundation for everything 
 
 - **`changed()`** — returns `True` if the catalogue has been modified since the last persist (dirty flag).
 - **`refresh(force=False)`** — re-reads the catalog from disk. If `force` is `True`, bypasses the cache. On success, updates `self._catalog` and the module-level aliases `CATALOG`, `MODELS_BY_ID`. Logs `"Catálogo recargado desde %s: %d modelos"`.
+- **`_fingerprint`** — a sha1 digest over the `(mtime_ns, size)` of every catalog source plus each model's `id:signature`. It is computed **once per `load()`**, not on every check, so the refresh loop can compare fingerprints cheaply and skip a full re-parse when nothing changed. The value is truncated to 16 hex characters for the log line.
 - **Module-level aliases.** `CATALOG_STORE`, `CATALOG`, `MODELS_BY_ID` are set once at module import time and point to the store instance. This avoids circular imports: other modules can `from server_core import CATALOG, MODELS_BY_ID` without importing `CatalogStore` itself.
 
 **Design note:** The catalog is a **single source of truth** for model identity. `training_core.py` resolves every model lookup through `core.MODELS_BY_ID.get(...)`, raising `ModelNotFound` if absent. `serving_core.py` resolves the catalog model for API docs through `find_model(settings.catalog, ...)`. No module maintains its own model registry.
@@ -313,7 +324,9 @@ These are used by the frontend to display model details without the frontend nee
 - **`trust_proxy`** — from `core.TRUST_PROXY`. When `False`, the server uses the direct client IP for rate limiting; when `True`, it trusts the `X-Forwarded-For` header.
 - **`template`** — initial `""`, lazy-loaded via `preview_template()`.
 
-**`refresh()`** — returns early if the catalog was explicitly injected (tests use `--package-dir` to inject a catalogue). Otherwise, calls `self.store.refresh()` and updates `self.catalog`.
+**`refresh()`** — returns early if the catalog was explicitly injected (tests use `--package-dir` to inject a catalogue). Otherwise, calls `self.store.refresh()`, updates `self.catalog` and calls `reindex()`.
+
+**`lookup_model(model_id)`** — O(1) model lookup used by every route that resolves a model by id (`model_or_404`, `find_payload_model`, invoke/notebook paths, `/related`, `/source`, `/preview`). `_index` is a `dict` of `model_id → model` built in `__init__` and rebuilt by `reindex()` whenever the catalogue is refreshed. Because test fixtures replace `settings.catalog` directly without calling `reindex()`, `lookup_model` falls back to a linear `core.find_model(self.catalog, model_id)` when the id is missing from the index — correctness first, fast path second.
 
 ### 4.2 `_AliasedBody` & Legacy Compatibility
 
@@ -329,9 +342,10 @@ This means an old client can send `{"id": "arima", "params": {...}}` and the ser
 
 `server_fastapi.py` defines the following route groups:
 
-- **`GET /api/models`** — list all models with pagination, search, category filter.
+- **`GET /api/models`** — list all models with pagination (`limit`/`offset`), free-text search (`q`), category filter (`category`) and tag filter (`tags`). The response includes `total`, `matched`, `count`, `has_more` and `next` (a `Link: rel="next"` header is also sent), plus `tag_facets` (per-tag counts over the filtered set) for the UI facet chips.
+- **`GET /api/search`** — autocomplete search with `?q=` (required), `?category=`, `?tags=` and `?limit=`. The optional `category` parameter is applied to both the matches and the suggestion base; `POST /api/search` is a deprecated alias.
 - **`GET /api/models/{model_id}`** — full model detail (methods, parameters, description).
-- **`GET /api/models/{model_id}/versions`** — version history.
+- **`GET /api/models/{model_id}/versions`** — version history. `git log` output is cached for `_GIT_CACHE_TTL` (300 s) keyed by `(path, limit)` and returned as defensive copies, so the endpoint does not shell out to git on every request.
 - **`POST /api/models/{model_id}/invoke`** — one-shot method invocation.
 - **`POST /api/models/{model_id}/load`** — load an artifact and return its description.
 - **`GET /api/models/{model_id}/files`** — list artifact files.
@@ -352,7 +366,8 @@ This means an old client can send `{"id": "arima", "params": {...}}` and the ser
 ### 4.5 Prometheus Middleware & Rate Limiting
 
 - **Prometheus middleware** — wraps every request. Increments `http_requests_total` (by method, status, endpoint label) and records `http_request_duration_seconds`.
-- **Rate limiter** — a `TokenBucket` middleware. Each client IP gets a bucket with `rate` tokens/sec and `burst` capacity. On 429, the response body is a JSON error. The bucket is refilled over time.
+- **Rate limiter** — a `TokenBucket` middleware. Each client IP gets a bucket with `rate` tokens/sec and `burst` capacity. On 429, the response body is a JSON error. The bucket is refilled over time. `RateLimiter` also keeps a `_last_prune` timestamp and evicts buckets idle for longer than the window on every `hit()`, so a long-running server with many short-lived clients does not accumulate stale entries.
+- **Static asset cache** — `serve_asset` caches `(mtime_ns, size, body, etag)` per asset path in `_ASSET_CACHE`. A cached entry is reused only while `os.stat` still reports the same `st_mtime_ns` and size, so editing a file in `web/` invalidates the cache automatically. The etag is derived from the mtime and body length.
 
 ### 4.6 Error Handling & Authentication
 

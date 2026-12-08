@@ -25,11 +25,10 @@ SERVER_DIR = REPO_ROOT / "server"
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(SERVER_DIR))
 
-from fastapi.testclient import TestClient  # noqa: E402
-
 import model_catalog  # noqa: E402
 import server_core as server  # noqa: E402
 import server_fastapi  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 INVOKE_MODULE = '''
 """Modelo de prueba para la invocación de métodos."""
@@ -1501,3 +1500,43 @@ def test_cli_can_list_the_catalog(capsys):
     assert server_fastapi._main(["--list"]) == 0
     output = capsys.readouterr().out
     assert "modelos" in output
+
+
+def test_search_accepts_a_category_filter(client):
+    broad = client.get("/api/search?q=auto")
+    assert broad.status_code == 200
+    categories = [model["category"] for model in broad.json()["results"]]
+    assert categories
+    target = categories[0]
+    filtered = client.get("/api/search?q=auto&category=" + target)
+    assert filtered.status_code == 200
+    models = filtered.json()["results"]
+    assert all(model["category"] == target for model in models)
+
+
+def test_models_list_exposes_tag_facets(client):
+    data = client.get("/api/models")
+    assert data.status_code == 200
+    assert "tag_facets" in data.json()
+    facets = data.json()["tag_facets"]
+    assert all("tag" in item and "count" in item for item in facets)
+
+
+def test_lookup_model_is_case_insensitive_and_handles_injected_catalogs(client, calculator):
+    settings = client.app.state.settings
+    # The fixture injected a single-entry catalog; the index was built before the
+    # injection, so the linear fallback must still find the model.
+    assert settings.lookup_model("calculator")["id"] == calculator["id"]
+    assert settings.lookup_model("Calculator")["id"] == calculator["id"]
+    assert settings.lookup_model("no-such-model") is None
+
+
+def test_serve_asset_caches_the_body(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    key = str(server.INDEX_FILE)
+    assert key in server_fastapi._ASSET_CACHE
+    mtime_ns, size, body, etag = server_fastapi._ASSET_CACHE[key]
+    assert size == len(body)
+    assert body == server.INDEX_FILE.read_bytes()
+    assert etag == f'"{mtime_ns:x}-{size:x}"'

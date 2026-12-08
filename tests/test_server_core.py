@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import pickle
 import re
 import sys
+import tempfile
 import textwrap
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -750,3 +753,78 @@ def test_simulationengine_loads_from_training_artifact_folder(tmp_path, monkeypa
     assert prepared["path"] == str((artifact / "model").resolve())
     result = core.run_load(model, prepared, timeout=60)
     assert result["type"] == "SimulationEngine"
+
+
+def test_rate_limiter_prunes_idle_buckets():
+    """Idle buckets are dropped so random client addresses cannot grow the table."""
+    limiter = core.RateLimiter(5, window=1.0)
+    old = time.monotonic() - 2.0
+    for index in range(50):
+        limiter._hits[f"client-{index}"] = deque([old])
+    limiter._last_prune = old
+    assert limiter.hit("fresh") is None
+    assert "fresh" in limiter._hits
+    assert all(not key.startswith("client-") for key in limiter._hits)
+
+
+def test_catalog_store_fingerprint_is_cached():
+    store = object.__new__(core.CatalogStore)
+    store._fingerprint = "cached1234"
+    store._catalog = []
+    store._mtimes = {}
+    assert store.fingerprint == "cached1234"
+
+
+def test_source_lines_cache_is_keyed_by_mtime():
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as handle:
+        handle.write("first\n")
+        path = handle.name
+    try:
+        assert model_catalog._source_lines(path)[-1] == "first\n"
+        time.sleep(0.01)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("second\n")
+        os.utime(path, None)
+        assert model_catalog._source_lines(path)[-1] == "second\n"
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+def test_git_versions_is_cached():
+    calls = []
+
+    def fake_git(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(
+            returncode=0,
+            stdout="abc123def456\x1f2024-01-01T00:00:00+00:00\x1fA. Dev\x1fInitial commit\n",
+            stderr="",
+        )
+
+    core._GIT_VERSIONS_CACHE.clear()
+    original = core._git
+    core._git = fake_git
+    try:
+        first = core.git_versions("likelihood/models", limit=3)
+        second = core.git_versions("likelihood/models", limit=3)
+        assert first == second
+        assert len(calls) == 1  # the second call is served from the cache
+        assert first[0]["short_commit"] == "abc123de"
+    finally:
+        core._git = original
+        core._GIT_VERSIONS_CACHE.clear()
+
+
+def test_model_payload_drops_the_search_haystack():
+    model = model_catalog.build_catalog()[0]
+    assert "_haystack" in model  # the catalog keeps it for searches
+    payload = core.model_payload(model)
+    assert "_haystack" not in payload
+
+
+def test_search_models_uses_the_precomputed_haystack():
+    catalog = model_catalog.build_catalog()
+    assert all("_haystack" in model for model in catalog)
+    matches = model_catalog.search_models(catalog, "arima")
+    assert matches
+    assert all("arima" in model["_haystack"] for model in matches)

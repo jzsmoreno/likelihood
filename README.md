@@ -554,8 +554,10 @@ Beyond the browser pages, the server exposes these JSON endpoints:
 
 ```text
 GET  /api/categories
-GET  /api/models
-POST /api/search                  # legacy search
+GET  /api/models                   # ?q=&category=&tags=&limit=&offset= -> tag_facets included
+GET  /api/search                   # autocomplete: ?q=&category=&tags=&limit=
+POST /api/search                   # legacy search (deprecated)
+GET  /api/models/{id}/related
 GET  /api/models/{id}/source
 GET  /api/models/{id}/versions
 POST /api/models/{id}/load

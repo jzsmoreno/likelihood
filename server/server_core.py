@@ -27,6 +27,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -257,6 +258,7 @@ class CatalogStore:
         self._mtimes: Dict[str, int] = {}
         self._checked_at = 0.0
         self.reloads = 0
+        self._fingerprint: Optional[str] = None
 
     def load(self) -> List[Dict[str, Any]]:
         """Rebuild the catalog unconditionally and remember the source mtimes."""
@@ -266,6 +268,11 @@ class CatalogStore:
             self._mtimes = self.source_mtimes()
             self._checked_at = time.monotonic()
             self.reloads += 1
+            digest = hashlib.sha1()
+            digest.update(str(sorted(self._mtimes.items())).encode("utf-8"))
+            for model in self._catalog:
+                digest.update(f"{model['id']}:{model['signature']}".encode("utf-8"))
+            self._fingerprint = digest.hexdigest()[:16]
             return self._catalog
 
     @property
@@ -280,12 +287,14 @@ class CatalogStore:
 
     @property
     def fingerprint(self) -> str:
-        """Short digest of the served catalog, used for the ``ETag`` responses."""
-        digest = hashlib.sha1()
-        digest.update(str(sorted(self._mtimes.items())).encode("utf-8"))
-        for model in self._catalog:
-            digest.update(f"{model['id']}:{model['signature']}".encode("utf-8"))
-        return digest.hexdigest()[:16]
+        """Short digest of the served catalog, used for the ``ETag`` responses.
+
+        Computed once per rebuild in :meth:`load`; every cacheable response
+        reuses it instead of re-hashing the whole catalog.
+        """
+        if self._fingerprint is None:
+            self.load()
+        return self._fingerprint or ""
 
     def source_mtimes(self) -> Dict[str, int]:
         """``{path: mtime_ns}`` of every model source of the package."""
@@ -458,6 +467,7 @@ class RateLimiter:
         self.window = window
         self._lock = threading.Lock()
         self._hits: Dict[str, Deque[float]] = {}
+        self._last_prune = time.monotonic()
 
     def hit(self, key: str) -> Optional[float]:
         """Register a request; return the seconds to wait when over the limit."""
@@ -465,6 +475,17 @@ class RateLimiter:
             return None
         now = time.monotonic()
         with self._lock:
+            # Drop buckets that have been idle for more than one window, so a
+            # sweep of random client addresses cannot grow the table forever.
+            if now - self._last_prune > self.window:
+                self._last_prune = now
+                stale = [
+                    client
+                    for client, bucket in self._hits.items()
+                    if not bucket or now - bucket[-1] > self.window
+                ]
+                for client in stale:
+                    del self._hits[client]
             bucket = self._hits.setdefault(key, deque())
             while bucket and now - bucket[0] > self.window:
                 bucket.popleft()
@@ -572,6 +593,7 @@ def model_brief(model: Dict[str, Any]) -> Dict[str, Any]:
 def model_payload(model: Dict[str, Any], include_source: bool = True) -> Dict[str, Any]:
     """Full JSON representation of ``model``."""
     payload = dict(model)
+    payload.pop("_haystack", None)
     if not include_source:
         payload.pop("source", None)
     payload["preview_url"] = f"/preview/{model['id']}"
@@ -2921,10 +2943,62 @@ def child_environment() -> Dict[str, str]:
     return environment
 
 
+#: Windows limits the CreateProcess command line to ~32,767 characters; the
+#: bootstrap scripts exceed that, so long scripts are written to a temp file.
+_WINDOWS_COMMAND_LINE_LIMIT = 30000
+
+
+def _bootstrap_argv(script: str) -> Tuple[List[str], Optional[str]]:
+    """Return ``(argv, temp_path)`` for running ``script`` in a child interpreter.
+
+    ``temp_path`` is not ``None`` when the script was too long for the command
+    line and had to be written to a temporary file; the caller is responsible
+    for removing it once the child has finished.
+    """
+    if len(script) > _WINDOWS_COMMAND_LINE_LIMIT:
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py", prefix="likelihood_", delete=False, encoding="utf-8"
+        )
+        try:
+            handle.write(script)
+        finally:
+            handle.close()
+        return [sys.executable, handle.name], handle.name
+    return [sys.executable, "-c", script], None
+
+
+def _remove_temp_script(path: Optional[str]) -> None:
+    """Best-effort removal of a bootstrap temp file created by ``_bootstrap_argv``."""
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:  # pragma: no cover - child still holding the file
+            pass
+
+
+def _run_bootstrap(script: str, payload: str, timeout: float) -> subprocess.CompletedProcess:
+    """Run ``script`` in a child interpreter with ``payload`` on stdin, blocking."""
+    argv, temp_script = _bootstrap_argv(script)
+    try:
+        return subprocess.run(
+            argv,
+            input=payload,
+            capture_output=True,
+            text=True,
+            cwd=str(REPO_ROOT),
+            env=child_environment(),
+            timeout=timeout,
+            check=False,
+        )
+    finally:
+        _remove_temp_script(temp_script)
+
+
 def _spawn(script: str) -> subprocess.Popen:
     """Start a child interpreter running ``script`` with piped stdin/stdout."""
+    argv, _ = _bootstrap_argv(script)
     return subprocess.Popen(
-        [sys.executable, "-c", script],
+        argv,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2980,16 +3054,7 @@ def run_playground(
     )
     started = time.monotonic()
     try:
-        completed = subprocess.run(
-            [sys.executable, "-c", _PLAYGROUND_BOOTSTRAP],
-            input=payload,
-            capture_output=True,
-            text=True,
-            cwd=str(REPO_ROOT),
-            env=child_environment(),
-            timeout=timeout,
-            check=False,
-        )
+        completed = _run_bootstrap(_PLAYGROUND_BOOTSTRAP, payload, timeout)
     except subprocess.TimeoutExpired as exc:
         raise PlaygroundError(
             f"La ejecución superó el límite de {timeout:g} segundos", status=504
@@ -3055,16 +3120,7 @@ def run_load(
     )
     started = time.monotonic()
     try:
-        completed = subprocess.run(
-            [sys.executable, "-c", _LOAD_BOOTSTRAP],
-            input=payload,
-            capture_output=True,
-            text=True,
-            cwd=str(REPO_ROOT),
-            env=child_environment(),
-            timeout=timeout,
-            check=False,
-        )
+        completed = _run_bootstrap(_LOAD_BOOTSTRAP, payload, timeout)
     except subprocess.TimeoutExpired as exc:
         raise LoadError(f"La carga superó el límite de {timeout:g} segundos", status=504) from exc
     elapsed = time.monotonic() - started
@@ -3522,16 +3578,7 @@ def run_invoke(
     payload = json.dumps(payload_data)
     started = time.monotonic()
     try:
-        completed = subprocess.run(
-            [sys.executable, "-c", _INVOKE_BOOTSTRAP],
-            input=payload,
-            capture_output=True,
-            text=True,
-            cwd=str(REPO_ROOT),
-            env=child_environment(),
-            timeout=timeout,
-            check=False,
-        )
+        completed = _run_bootstrap(_INVOKE_BOOTSTRAP, payload, timeout)
     except subprocess.TimeoutExpired as exc:
         raise InvocationError(
             f"La llamada superó el límite de {timeout:g} segundos", status=504
@@ -3652,16 +3699,7 @@ def run_series_analysis(
     payload = json.dumps(payload_data)
     started = time.monotonic()
     try:
-        completed = subprocess.run(
-            [sys.executable, "-c", _SERIES_BOOTSTRAP],
-            input=payload,
-            capture_output=True,
-            text=True,
-            cwd=str(REPO_ROOT),
-            env=child_environment(),
-            timeout=timeout,
-            check=False,
-        )
+        completed = _run_bootstrap(_SERIES_BOOTSTRAP, payload, timeout)
     except subprocess.TimeoutExpired as exc:
         raise InvocationError(
             f"El análisis de series superó el límite de {timeout:g} segundos", status=504
@@ -3733,16 +3771,7 @@ def run_series_fit(
     payload = json.dumps(payload_data)
     started = time.monotonic()
     try:
-        completed = subprocess.run(
-            [sys.executable, "-c", _SERIES_FIT_BOOTSTRAP],
-            input=payload,
-            capture_output=True,
-            text=True,
-            cwd=str(REPO_ROOT),
-            env=child_environment(),
-            timeout=timeout,
-            check=False,
-        )
+        completed = _run_bootstrap(_SERIES_FIT_BOOTSTRAP, payload, timeout)
     except subprocess.TimeoutExpired as exc:
         raise InvocationError(
             f"El entrenamiento por series superó el límite de {timeout:g} segundos",
@@ -4574,12 +4603,23 @@ def _git(*arguments: str, timeout: float = 10.0) -> subprocess.CompletedProcess:
     )
 
 
+#: ``git log`` results per ``(path, limit)``; history only changes on commit or
+#: pull, so a short TTL cache avoids a subprocess on every versions request.
+_GIT_VERSIONS_CACHE: Dict[Tuple[str, int], Tuple[float, List[Dict[str, str]]]] = {}
+#: Seconds a ``git log`` result stays cached.
+_GIT_CACHE_TTL = 300.0
+
+
 def git_versions(path: str, limit: int = 10) -> List[Dict[str, str]]:
     """Return commits that touched ``path``, newest first.
 
     Raises :class:`APIError` with status ``503`` when git is unavailable or the path has no history,
     which is the honest answer for that endpoint.
     """
+    cache_key = (path, limit)
+    cached = _GIT_VERSIONS_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] < _GIT_CACHE_TTL:
+        return [dict(version) for version in cached[1]]
     completed = _git(
         "log",
         f"--max-count={max(1, limit)}",
@@ -4609,7 +4649,8 @@ def git_versions(path: str, limit: int = 10) -> List[Dict[str, str]]:
                 "subject": subject,
             }
         )
-    return versions
+    _GIT_VERSIONS_CACHE[cache_key] = (time.monotonic(), versions)
+    return [dict(version) for version in versions]
 
 
 def git_blob(path: str, ref: str) -> str:

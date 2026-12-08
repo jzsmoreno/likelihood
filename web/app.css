@@ -2815,3 +2815,10 @@ pre.code.is-clamped::after {
   a { color: #000; text-decoration: none; }
 }
 
+
+/* "Cargar más" footer below the rendered page of results. */
+.load-more {
+  display: flex;
+  justify-content: center;
+  padding: 10px 0 18px;
+}

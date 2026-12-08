@@ -105,7 +105,7 @@ Si el cliente envía `{"model_id": 123}`, Pydantic acepta (123 se convierte a st
 4. El barril se refill gradualmente.
 5. `burst` es la capacidad máxima del barril (permite ráfagas cortas sin rechazar).
 
-**En el proyecto:** El middleware asigna un barril por IP. Si un cliente hace 100 peticiones en 1 segundo y el rate es 20/s, las primeras 20 pasan (si burst=20), las siguientes 80 reciben 429.
+**En el proyecto:** El middleware asigna un barril por IP. Si un cliente hace 100 peticiones en 1 segundo y el rate es 20/s, las primeras 20 pasan (si burst=20), las siguientes 80 reciben 429. Además, `RateLimiter` guarda un timestamp `_last_prune` y, en cada `hit()`, **purga los barriles inactivos** que llevan más del window sin tráfico: así un servidor de larga duración con muchos clientes de corta vida no acumula entradas obsoletas en memoria.
 
 ---
 
@@ -259,6 +259,20 @@ Si mañana necesitas cambiar cómo se ejecutan modelos, solo tocas `server_core.
 
 ---
 
+### Memoization (`lru_cache`) y Cachés Invalidables
+
+**¿Qué es?** Guardar el resultado de una función costosa bajo su clave de entrada. `functools.lru_cache(maxsize=N)` es una versión con límite (LRU: descarta la entrada menos usada cuando el caché se llena).
+
+**¿Por qué?** En la construcción del catálogo, el mismo archivo fuente se parsea dos veces (una para recolectar clases de módulo, otra para indexar métodos). `_parse_source(path)` está decorado con `@lru_cache(maxsize=1024)`: el segundo parseo del mismo archivo es un lookup de diccionario.
+
+**Invalidación por `mtime`:** para cachés que dependen de archivos del disco, la clave incluye `os.stat(path).st_mtime_ns` (marcador de tiempo de modificación en nanosegundos). Si el archivo se edita, la clave cambia y la entrada vieja se invalida automáticamente sin lógica explícita. Así funcionan `_source_lines_cached(path, mtime_ns)` (listas de líneas fuente para `/source`) y `_ASSET_CACHE` en `serve_asset` (cuerpo de archivos estáticos de `web/`, junto con tamaño y ETag).
+
+**TTL (Time To Live):** otra forma de invalidación: la entrada caduca sola después de N segundos. `_GIT_VERSIONS_CACHE` (con `_GIT_CACHE_TTL = 300.0`) evita lanzar `git log` en cada request al endpoint de versiones; se devuelve una copia defensiva para que el llamante no mutifique el caché.
+
+**Fingerprint (huella digital):** un hash barato (sha1 sobre `mtime_ns` + tamaño de cada fuente, más `id:signature` de cada modelo) que resume "el catálogo cambió o no". `CatalogStore` lo calcula **una sola vez por `load()`** en lugar de recalcularlo en cada chequeo, permitiendo saltar el re-parse completo cuando nada cambió.
+
+---
+
 ### Dirty Flag (Bandera Sucia)
 
 **¿Qué es?** Un booleano que marca si los datos han sido **modificados** desde la última vez que se guardaron al disco.
@@ -341,6 +355,32 @@ Si mañana necesitas cambiar cómo se ejecutan modelos, solo tocas `server_core.
 **En el proyecto:** `GET /health` devuelve `{"status": "ok"}` sin autenticación. La `AuthMiddleware` lo excluye explícitamente.
 
 ---
+
+### Índice de Búsqueda y `_haystack` (Precomputado)
+
+**¿Qué es?** Una cadena de texto minúscula que concatena los campos buscables de un modelo (nombre, descripción, tags, categoría…), precomputada en el build del catálogo como `model["_haystack"]`.
+
+**¿Por qué?** `search_payload()` antes re-serializaba cada modelo en cada consulta. Ahora el costo de construir el índice se paga **una vez** por modelo durante `build_catalog()`, y buscar es un simple `substring in haystack`.
+
+**No debe filtrarse:** `_haystack` lleva guion bajo por convención y `model_payload()` hace `pop("_haystack")` antes de serializar, para que el índice interno no aparezca en las respuestas de la API.
+
+### Indexación O(1) (`lookup_model`)
+
+**¿Qué es?** Un `dict` `model_id → modelo` (`ServerSettings._index`) que reconstruye `reindex()` tras cada `refresh()`, sustituyendo la búsqueda lineal por modelo en cada endpoint.
+
+**Por qué un fallback lineal:** los tests de fixtures reemplazan `settings.catalog` directamente sin llamar `reindex()`. `lookup_model` busca primero en el índice y, si la clave no existe, cae a `find_model(self.catalog, model_id)` (búsqueda lineal): velocidad primero, corrección siempre.
+
+### Facets (Conteos de Facetas)
+
+**¿Qué es?** Conteos por valor de un campo de agrupación (por ejemplo, cuántos modelos tienen cada tag o categoría), usados para pintar chips/filtros en la UI.
+
+**En el proyecto:** `facet_counts(catalog)` produce `tag_facets`/`category` counts; `GET /api/models` incluye `tag_facets` (conteos sobre el conjunto ya filtrado) para que la UI muestre cuántos modelos hay por tag.
+
+### Paginación (Cursor `next` / `offset`)
+
+**¿Qué es?** Devolver solo un trozo (`limit`/`offset`) de una colección grande, con metadatos `total`, `matched`, `has_more` y `next` (además de la cabecera HTTP `Link: rel="next"`).
+
+**En el proyecto:** el servidor pagina con `limit`/`offset` (tope `MAX_PAGE_SIZE = 200`); la UI del catálogo (`web/catalog.js`) pide páginas de 200, muestra slices de 50 (`PAGE_SIZE`) y añade un botón "Cargar más" que pide la siguiente página y deduplica por `id`.
 
 ### SSRF (Server-Side Request Forgery)
 

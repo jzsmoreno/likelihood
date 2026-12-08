@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -394,10 +395,31 @@ STRING_PLACEHOLDERS = {
 
 
 @lru_cache(maxsize=None)
-def _source_lines(path: str) -> Tuple[str, ...]:
-    """Read a source file once and cache its lines."""
+def _source_lines_cached(path: str, mtime_ns: int) -> Tuple[str, ...]:
+    """Read a source file once and cache its lines, keyed by mtime."""
     with open(path, "r", encoding="utf-8") as handle:
         return tuple(handle.read().splitlines(keepends=True))
+
+
+def _source_lines(path: str) -> Tuple[str, ...]:
+    """Source lines of ``path``; edited files are re-read, never served stale."""
+    try:
+        mtime_ns = os.stat(path).st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return _source_lines_cached(path, mtime_ns)
+
+
+@lru_cache(maxsize=1024)
+def _parse_source(path: str) -> ast.Module:
+    """Parse ``path`` and cache the tree.
+
+    Both the model collection and :func:`class_index` parse the same package
+    files on every rebuild; sharing one cache keeps the work proportional to
+    the number of edited files instead of the size of the package.
+    """
+    with open(path, "r", encoding="utf-8") as handle:
+        return ast.parse(handle.read(), filename=path)
 
 
 def _node_source(path: Path, node: ast.AST) -> str:
@@ -763,6 +785,10 @@ def _to_model(record: Dict[str, Any]) -> Dict[str, Any]:
     model["loaders"] = _model_loaders(model) or _compat_loaders(model)
     model["tags"] = _tags(model)
     model["line_count"] = model["source"].count("\n") + 1
+    # Precomputed once per catalog build so every search request scans a plain
+    # string instead of re-serialising every model field.  The web API pops it
+    # before serialising (:func:`server_core.model_payload`).
+    model["_haystack"] = _haystack(model)
     for private in ("_node", "docstring"):
         model.pop(private, None)
     return model
@@ -823,7 +849,7 @@ def _collect_module(
     min_parameters: int,
 ) -> List[Dict[str, Any]]:
     """Extract every model record defined in a single module."""
-    tree = ast.parse(module_path.read_text(encoding="utf-8"))
+    tree = _parse_source(str(module_path))
     category = _category_of(module_path, package_dir)
     module_name = _module_name(module_path, package_dir, package)
     if category == "utils" and not include_private:
@@ -906,7 +932,7 @@ def class_index(package_dir: Path) -> Dict[str, ast.ClassDef]:
         if "__pycache__" in path.parts:
             continue
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = _parse_source(str(path))
         except (SyntaxError, UnicodeDecodeError):  # pragma: no cover - defensive
             continue
         for node in tree.body:
@@ -1103,6 +1129,9 @@ def filter_by_category(catalog: Sequence[Dict[str, Any]], category: str) -> List
 
 def _haystack(model: Dict[str, Any]) -> str:
     """Every searchable text of ``model`` joined into a single string."""
+    cached = model.get("_haystack")
+    if cached:
+        return str(cached)
     parts = [
         model["id"],
         model["title"],
