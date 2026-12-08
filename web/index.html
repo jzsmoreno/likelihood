@@ -216,9 +216,9 @@
           <button class="btn btn-ghost btn-sm" id="reset-filters" type="button" hidden>Restablecer</button>
         </div>
         <div class="filter-chips" id="active-filters" hidden></div>
-        <div id="results" aria-busy="true" aria-live="polite"></div>
+        <div id="results" aria-busy="true"></div>
         <div class="panel-footer" id="result-bar" hidden>
-          <span id="result-count"></span>
+          <span id="result-count" role="status" aria-live="polite"></span>
           <span class="result-note" id="result-hint"></span>
         </div>
       </section>

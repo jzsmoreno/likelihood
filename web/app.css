@@ -2822,3 +2822,80 @@ pre.code.is-clamped::after {
   justify-content: center;
   padding: 10px 0 18px;
 }
+
+/* --------------------------------------------------------------------------
+   22. Catalog UX enhancements (search fallback, keyboard nav, drawer extras)
+   -------------------------------------------------------------------------- */
+
+/* Narrow-screen repeat of the hidden tag/load columns inside the name cell. */
+.table .cell-name .cell-sub {
+  display: none;
+}
+
+@media (max-width: 1100px) {
+  .table .cell-name .cell-sub {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    align-items: center;
+    margin-top: 4px;
+  }
+
+  .table .cell-name .cell-sub .tag {
+    font-size: 10px;
+  }
+}
+
+/* Keyboard traversal focus ring for rows and cards. */
+.table tbody tr[data-id]:focus-visible,
+.catalog-card:focus-visible {
+  outline: 2px solid var(--db-blue);
+  outline-offset: -2px;
+  border-radius: var(--db-r-sm);
+}
+
+/* Card-view skeleton, mirroring the table-view one. */
+.skeleton-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+}
+
+.skeleton-card .catalog-card-head {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.skeleton-icon {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--db-r-sm);
+}
+
+.skeleton-title {
+  height: 13px;
+  width: 60%;
+}
+
+.skeleton-line {
+  height: 11px;
+  width: 100%;
+}
+
+.skeleton-line.is-short {
+  width: 45%;
+}
+
+/* Previous/next model navigation in the drawer footer. */
+.drawer-nav {
+  display: flex;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.drawer-nav .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}

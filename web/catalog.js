@@ -27,10 +27,12 @@
     categories: [],      // category index
     total: 0,            // models in the catalog
     category: '',        // active category filter
-    tag: '',             // active tag filter (chosen from a card or the drawer)
+    tags: [],            // active tag filters (chosen from a card or the drawer)
     attribute: '',       // active availability filter
     query: '',           // active search text
     terms: [],           // normalized search terms (used to highlight)
+    deepSearched: false, // a full-catalog search already ran for the current query
+    visibleList: [],     // last filtered list (drawer previous/next navigation)
     sort: 'catalog',
     dir: 'asc',
     view: 'table',
@@ -384,11 +386,14 @@
     return true;
   }
 
-  function hasTag(model, tag) {
-    var wanted = String(tag || '').toLowerCase();
-    if (!wanted) return true;
-    return (model.tags || []).some(function (item) {
-      return String(item).toLowerCase() === wanted;
+  /* A model passes the tag filter only when every selected tag is present. */
+  function tagsMatch(model) {
+    if (!state.tags.length) return true;
+    var own = (model.tags || []).map(function (item) {
+      return String(item).toLowerCase();
+    });
+    return state.tags.every(function (wanted) {
+      return own.indexOf(String(wanted).toLowerCase()) !== -1;
     });
   }
 
@@ -402,7 +407,7 @@
 
   function matches(model, terms) {
     if (state.category && model.category !== state.category) return false;
-    if (state.tag && !hasTag(model, state.tag)) return false;
+    if (!tagsMatch(model)) return false;
     if (!attributeMatches(model)) return false;
     if (!terms.length) return true;
     var haystack = searchHaystack(model);
@@ -486,12 +491,54 @@
   function applyFilters() {
     state.visibleCount = PAGE_SIZE;
     var list = visibleModels();
+    state.visibleList = list;
+    /* A search may miss models that live on server pages that were never
+       loaded: fall back to one full-catalog server search before giving up. */
+    if (state.query && !list.length && !state.deepSearched) {
+      state.deepSearched = true;
+      deepSearch();
+      return;
+    }
     renderResults(list);
-    renderResultBar(list.length);
+    renderResultBar(Math.min(list.length, state.visibleCount), list.length);
     renderSortDirection();
     syncSidebar();
     syncViewButtons();
     syncUrl(false);
+  }
+
+  /* Search the whole catalog server-side (beyond the pages loaded so far) and
+     merge the matches into the local model list. */
+  function deepSearch() {
+    var url = API + '/search?q=' + encodeURIComponent(state.query) + '&limit=200';
+    if (state.category) url += '&category=' + encodeURIComponent(state.category);
+    state.tags.forEach(function (tag) {
+      url += '&tags=' + encodeURIComponent(tag);
+    });
+    dom.results.setAttribute('aria-busy', 'true');
+    dom.results.innerHTML =
+      '<div class="loader"><span class="spinner" aria-hidden="true"></span>' +
+      'Buscando en el catálogo completo…</div>';
+    window.fetch(url)
+      .then(function (response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+      })
+      .then(function (data) {
+        var known = {};
+        state.models.forEach(function (model) { known[model.id] = true; });
+        each(data && data.results, function (model) {
+          if (model && model.id && !known[model.id]) {
+            state.models.push(model);
+            known[model.id] = true;
+          }
+        });
+      })
+      .catch(function () { /* keep whatever was already loaded */ })
+      .then(function () {
+        dom.results.removeAttribute('aria-busy');
+        applyFilters();
+      });
   }
 
   /* ------------------------------------------------------------------ */
@@ -511,7 +558,10 @@
     var tags = (model.tags || []).slice(0, limit);
     if (!tags.length) return '<span class="faint">—</span>';
     return '<div class="tag-row">' + tags.map(function (tag) {
-      var active = state.tag && String(tag).toLowerCase() === state.tag.toLowerCase();
+      var lower = String(tag).toLowerCase();
+      var active = state.tags.some(function (item) {
+        return String(item).toLowerCase() === lower;
+      });
       return '<button type="button" class="tag' + (active ? ' is-active' : '') +
         '" data-tag="' + esc(tag) + '" aria-pressed="' + (active ? 'true' : 'false') +
         '" title="Filtrar por la etiqueta ' + esc(tag) + '">' + highlight(tag, terms) + '</button>';
@@ -545,13 +595,22 @@
     var availability = model.loadable
       ? '<span class="badge badge-green"><span class="dot"></span>Cargable</span>'
       : '<span class="faint">—</span>';
-    return '<tr data-id="' + esc(model.id) + '"' +
+    /* Below 640px the tag and load columns are hidden, so the same facts are
+       repeated inside the name cell on narrow screens. */
+    var sub =
+      '<span class="cell-sub">' +
+      (model.loadable
+        ? '<span class="badge badge-green"><span class="dot"></span>Cargable</span>'
+        : '') +
+      modelTags(model, 3) +
+      '</span>';
+    return '<tr data-id="' + esc(model.id) + '" tabindex="-1"' +
       (state.currentId === model.id ? ' class="is-selected"' : '') + '>' +
       '<td><div class="cell-name">' +
       '<span class="model-icon" aria-hidden="true">' + esc(model.icon) + '</span>' +
       '<div><a class="model-title" href="' + url + '" data-action="open">' +
       highlight(model.title, terms) + '</a>' +
-      '<span class="model-id">' + esc(model.id) + '</span></div>' +
+      '<span class="model-id">' + esc(model.id) + '</span>' + sub + '</div>' +
       infoButton(model) + '</div></td>' +
       '<td><span class="badge category-' + esc(model.category) + '">' +
       esc(model.category_label) + '</span></td>' +
@@ -588,7 +647,8 @@
   function renderEmpty() {
     var detail = state.query
       ? 'Ningún modelo coincide con «' + state.query + '»' +
-        (state.tag ? ' y la etiqueta «' + state.tag + '»' : '') + '.'
+        (state.tags.length
+          ? ' y las etiquetas «' + state.tags.join('», «') + '»' : '') + '.'
       : 'No hay modelos con esta combinación de filtros.';
     dom.results.innerHTML =
       '<div class="empty-state">' +
@@ -675,7 +735,7 @@
       : '';
     return '<article class="catalog-card' +
       (state.currentId === model.id ? ' is-selected' : '') +
-      '" data-id="' + esc(model.id) + '">' +
+      '" data-id="' + esc(model.id) + '" tabindex="-1">' +
       '<div class="catalog-card-head">' +
       '<span class="catalog-card-icon" aria-hidden="true">' + esc(model.icon) + '</span>' +
       '<div class="catalog-card-heading">' +
@@ -727,19 +787,26 @@
     return labels[id] || id;
   }
 
-  function filterChip(kind, label) {
-    return '<button type="button" class="chip" data-clear="' + kind +
-      '" title="Quitar este filtro">' + esc(label) +
+  function filterChip(kind, label, value) {
+    return '<button type="button" class="chip" data-clear="' + kind + '"' +
+      (value ? ' data-tag="' + esc(value) + '"' : '') +
+      ' title="Quitar este filtro">' + esc(label) +
       '<span class="chip-x" aria-hidden="true">×</span>' +
       '<span class="sr-only">Quitar el filtro</span></button>';
   }
 
-  function renderResultBar(count) {
+  function renderResultBar(shown, count) {
     if (!dom.resultBar) return;
     var noun = count === 1 ? 'modelo' : 'modelos';
-    var text = count === state.total
-      ? 'Mostrando los ' + count + ' ' + noun + ' del catálogo'
-      : 'Mostrando ' + count + ' de ' + state.total + ' ' + noun;
+    var text;
+    if (shown < count) {
+      text = 'Mostrando ' + shown + ' de ' + count + ' ' + noun +
+        ' — pulsa «Cargar más»';
+    } else if (count === state.total) {
+      text = 'Mostrando los ' + count + ' ' + noun + ' del catálogo';
+    } else {
+      text = 'Mostrando ' + count + ' de ' + state.total + ' ' + noun;
+    }
     dom.resultCount.textContent = text;
     dom.resultBar.hidden = false;
     if (dom.resultHint) {
@@ -751,7 +818,9 @@
     var chips = [];
     if (state.category) chips.push(filterChip('category', 'Categoría: ' + categoryLabel(state.category)));
     if (state.attribute) chips.push(filterChip('attribute', 'Atributo: ' + attributeLabel(state.attribute)));
-    if (state.tag) chips.push(filterChip('tag', 'Etiqueta: ' + state.tag));
+    state.tags.forEach(function (tag) {
+      chips.push(filterChip('tag', 'Etiqueta: ' + tag, tag));
+    });
     if (state.query) chips.push(filterChip('query', 'Búsqueda: ' + state.query));
     dom.activeFilters.innerHTML = chips.length
       ? '<span class="chips-label">Filtros</span>' + chips.join('')
@@ -760,16 +829,19 @@
     if (dom.reset) dom.reset.hidden = !chips.length;
   }
 
+  var SORT_HINTS = {
+    catalog: ['del primero al último', 'del último al primero'],
+    title: ['de la A a la Z', 'de la Z a la A'],
+    category: ['por nombre de categoría, A→Z', 'por nombre de categoría, Z→A'],
+    parameters: ['de más a menos', 'de menos a más'],
+    methods: ['de más a menos', 'de menos a más']
+  };
+
   function renderSortDirection() {
     if (!dom.sortDir) return;
     var descending = state.dir === 'desc';
-    var numeric = state.sort === 'parameters' || state.sort === 'methods';
-    var hint = descending
-      ? (numeric ? 'de menos a más' : 'de la Z a la A')
-      : (numeric ? 'de más a menos' : 'de la A a la Z');
-    if (state.sort === 'catalog') {
-      hint = descending ? 'del último al primero' : 'del primero al último';
-    }
+    var pair = SORT_HINTS[state.sort] || ['ascendente', 'descendente'];
+    var hint = descending ? pair[1] : pair[0];
     dom.sortDir.textContent = descending ? '↓' : '↑';
     dom.sortDir.title = 'Invertir el orden (' + hint + ')';
     dom.sortDir.setAttribute('aria-label', 'Invertir el orden, ahora ' + hint);
@@ -852,6 +924,7 @@
         if (requestId !== state.requestId) return;
         if (!data || !data.success || !data.model) throw new Error('Modelo no disponible');
         renderDrawer(data.model);
+        loadRelated(id);
       })
       .catch(function (error) {
         if (requestId !== state.requestId) return;
@@ -965,6 +1038,48 @@
       '</section>';
   }
 
+  /* Append the related-models section once the endpoint answers. */
+  function loadRelated(modelId) {
+    window.fetch(API + '/models/' + encodeURIComponent(modelId) + '/related?limit=4')
+      .then(function (response) {
+        return response.ok ? response.json() : null;
+      })
+      .then(function (data) {
+        if (!data || !data.related || !data.related.length) return;
+        if (state.currentId !== modelId) return;
+        var section = document.createElement('section');
+        section.className = 'drawer-section';
+        section.innerHTML = '<h3>Modelos relacionados</h3><div class="related-grid">' +
+          data.related.map(function (entry) {
+            var hint = (entry.shared_tags || []).length
+              ? 'Etiquetas en común: ' + entry.shared_tags.join(', ')
+              : 'Misma categoría';
+            return '<button type="button" class="related-card" data-related="' +
+              esc(entry.id) + '">' +
+              '<span class="related-icon" aria-hidden="true">' + esc(entry.icon || '•') + '</span>' +
+              '<span class="related-body">' +
+              '<span class="related-title">' + esc(entry.title || entry.id) + '</span>' +
+              '<span class="related-desc">' + esc(entry.short_description || '') + '</span>' +
+              '<span class="related-hint">' + esc(hint) + '</span>' +
+              '</span></button>';
+          }).join('') + '</div>';
+        dom.drawerBody.appendChild(section);
+      })
+      .catch(function () { /* related models are optional */ });
+  }
+
+  /* Open the previous/next model of the currently rendered result list. */
+  function openNeighbor(delta) {
+    var order = state.visibleList || [];
+    var index = -1;
+    order.forEach(function (item, position) {
+      if (item.id === state.currentId) index = position;
+    });
+    if (index === -1) return;
+    var next = order[index + delta];
+    if (next) openDrawer(next.id, null, true);
+  }
+
   function renderDrawer(model) {
     state.current = model;
     setDrawerHeader(model);
@@ -983,11 +1098,28 @@
       exampleSection(model)
     ];
     dom.drawerBody.innerHTML = sections.join('');
-    dom.drawerFooter.innerHTML =
+    var nav = '';
+    var order = state.visibleList || [];
+    var position = -1;
+    order.forEach(function (item, index) {
+      if (item.id === model.id) position = index;
+    });
+    if (order.length > 1 && position !== -1) {
+      nav = '<span class="drawer-nav">' +
+        (position > 0
+          ? '<button class="btn btn-secondary btn-sm" type="button" data-neighbor="-1">‹ Anterior</button>'
+          : '') +
+        (position < order.length - 1
+          ? '<button class="btn btn-secondary btn-sm" type="button" data-neighbor="1">Siguiente ›</button>'
+          : '') +
+        '</span>';
+    }
+    dom.drawerFooter.innerHTML = nav +
       '<a class="btn btn-primary" href="' + previewUrl(model) + '">Abrir página del modelo</a>' +
       '<a class="btn btn-secondary" href="' + notebookUrl(model) + '" download>Notebook</a>' +
       '<button class="btn btn-secondary" type="button" data-copy="#drawer-import"' +
       ' data-toast="Importación copiada">Copiar import</button>' +
+      '<button class="btn btn-ghost" type="button" data-copy-link>Enlace</button>' +
       '<a class="btn btn-ghost" href="/api/models/' + encodeURIComponent(model.id) +
       '/source" target="_blank" rel="noopener">Código fuente</a>';
     bindCopyButtons(dom.drawerBody);
@@ -1104,7 +1236,18 @@
       closeInfo(false);
     });
     /* A floating panel would drift away from its trigger: close it instead. */
-    window.addEventListener('scroll', function () { closeInfo(false); }, { passive: true });
+    /* Re-anchor the floating panel while scrolling; close it once its trigger
+       leaves the viewport. */
+    window.addEventListener('scroll', function () {
+      if (!dom.infoPopover || dom.infoPopover.hidden || !infoState.trigger) return;
+      var rect = infoState.trigger.getBoundingClientRect();
+      var viewportHeight = window.innerHeight || 768;
+      if (rect.bottom < 0 || rect.top > viewportHeight) {
+        closeInfo(false);
+        return;
+      }
+      positionInfo(infoState.trigger);
+    }, { passive: true });
     window.addEventListener('resize', function () { closeInfo(false); });
   }
 
@@ -1114,7 +1257,7 @@
 
   function readQuery() {
     var result = {
-      category: '', attribute: '', tag: '', q: '',
+      category: '', attribute: '', tags: [], q: '',
       sort: 'catalog', dir: '', view: 'table', model: ''
     };
     var raw = window.location.search.replace(/^\?/, '');
@@ -1125,7 +1268,7 @@
       var key = decodeURIComponent(index === -1 ? pair : pair.slice(0, index));
       var value = index === -1 ? '' : decodeURIComponent(pair.slice(index + 1).replace(/\+/g, ' '));
       if (key === 'category') result.category = value;
-      else if (key === 'tag' || key === 'tags') result.tag = value;
+      else if (key === 'tag' || key === 'tags') result.tags.push(value);
       else if (key === 'q') result.q = value;
       else if (key === 'sort') result.sort = value;
       else if (key === 'dir' || key === 'order') result.dir = value;
@@ -1141,7 +1284,9 @@
     var params = [];
     if (state.category) params.push('category=' + encodeURIComponent(state.category));
     if (state.attribute) params.push('attribute=' + encodeURIComponent(state.attribute));
-    if (state.tag) params.push('tag=' + encodeURIComponent(state.tag));
+    state.tags.forEach(function (tag) {
+      params.push('tag=' + encodeURIComponent(tag));
+    });
     if (state.query) params.push('q=' + encodeURIComponent(state.query));
     if (state.sort !== 'catalog') params.push('sort=' + encodeURIComponent(state.sort));
     if (state.dir !== naturalDir(state.sort)) params.push('dir=' + state.dir);
@@ -1158,7 +1303,7 @@
   function applyQuery(query) {
     state.category = query.category || '';
     state.attribute = query.attribute || '';
-    state.tag = query.tag || '';
+    state.tags = query.tags || [];
     state.query = query.q || '';
     state.sort = SORTS[query.sort] ? query.sort : 'catalog';
     state.dir = query.dir === 'asc' || query.dir === 'desc' ? query.dir : naturalDir(state.sort);
@@ -1194,7 +1339,15 @@
 
   function setTag(tag) {
     var value = String(tag || '').trim();
-    state.tag = state.tag.toLowerCase() === value.toLowerCase() ? '' : value;
+    var index = -1;
+    state.tags.forEach(function (item, position) {
+      if (String(item).toLowerCase() === value.toLowerCase()) index = position;
+    });
+    if (index !== -1) {
+      state.tags.splice(index, 1);
+    } else if (value) {
+      state.tags.push(value);
+    }
     applyFilters();
   }
 
@@ -1215,16 +1368,23 @@
     applyFilters();
   }
 
-  function clearFilter(kind) {
+  function clearFilter(kind, value) {
     if (kind === 'category') {
       state.category = '';
       renderCategorySelect();
     } else if (kind === 'attribute') {
       state.attribute = '';
     } else if (kind === 'tag') {
-      state.tag = '';
+      if (value === undefined) {
+        state.tags = [];
+      } else {
+        state.tags = state.tags.filter(function (item) {
+          return String(item).toLowerCase() !== String(value).toLowerCase();
+        });
+      }
     } else if (kind === 'query') {
       state.query = '';
+      state.deepSearched = false;
       dom.search.value = '';
       dom.clear.hidden = true;
     }
@@ -1234,8 +1394,9 @@
   function resetFilters() {
     state.category = '';
     state.attribute = '';
-    state.tag = '';
+    state.tags = [];
     state.query = '';
+    state.deepSearched = false;
     dom.search.value = '';
     dom.clear.hidden = true;
     renderCategorySelect();
@@ -1302,10 +1463,29 @@
     syncSidebarToggle();
   }
 
+  var SUN_ICON =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">' +
+    '<circle cx="8" cy="8" r="3.2"/>' +
+    '<path d="M8 1v1.6M8 13.4V15M1 8h1.6M13.4 8H15M3.1 3.1l1.1 1.1M11.8 11.8l1.1 1.1' +
+    'M12.9 3.1l-1.1 1.1M4.2 11.8l-1.1 1.1" stroke-linecap="round"/></svg>';
+  var MOON_ICON =
+    '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">' +
+    '<path d="M13.8 10.3A6.2 6.2 0 0 1 5.7 2.2a6.2 6.2 0 1 0 8.1 8.1z"/></svg>';
+
   function currentTheme() {
     var explicit = document.documentElement.getAttribute('data-theme');
     if (explicit === 'light' || explicit === 'dark') return explicit;
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+
+  /* The toggle shows the theme it will switch TO, so the icon reflects state. */
+  function renderThemeIcon() {
+    if (!dom.themeToggle) return;
+    var dark = currentTheme() === 'dark';
+    dom.themeToggle.innerHTML = dark ? SUN_ICON : MOON_ICON;
+    dom.themeToggle.setAttribute('aria-pressed', String(dark));
+    dom.themeToggle.setAttribute('aria-label',
+      dark ? 'Activar el tema claro' : 'Activar el tema oscuro');
   }
 
   function toggleTheme() {
@@ -1316,12 +1496,26 @@
     } catch (error) {
       /* storage is optional */
     }
+    renderThemeIcon();
     toast(next === 'dark' ? 'Tema oscuro activado' : 'Tema claro activado');
   }
 
   function renderSkeleton() {
+    if (state.view === 'cards') {
+      var cards = '';
+      for (var index = 0; index < 6; index += 1) {
+        cards += '<article class="catalog-card skeleton-card" aria-hidden="true">' +
+          '<div class="catalog-card-head">' +
+          '<span class="skeleton skeleton-icon"></span>' +
+          '<div class="skeleton skeleton-title"></div></div>' +
+          '<div class="skeleton skeleton-line"></div>' +
+          '<div class="skeleton skeleton-line is-short"></div></article>';
+      }
+      dom.results.innerHTML = '<div class="card-grid">' + cards + '</div>';
+      return;
+    }
     var rows = '';
-    for (var index = 0; index < 7; index += 1) {
+    for (var rowIndex = 0; rowIndex < 7; rowIndex += 1) {
       rows += '<div class="skeleton skeleton-row"></div>';
     }
     dom.results.innerHTML = '<div class="skeleton-list">' + rows + '</div>';
@@ -1339,8 +1533,30 @@
     searchTimer = window.setTimeout(function () {
       if (value === state.query) return;
       state.query = value;
+      state.deepSearched = false;
       applyFilters();
     }, SEARCH_DELAY);
+  }
+
+  /* Keyboard traversal of the rendered rows/cards (↑ / ↓, Enter to open). */
+  function resultItems() {
+    return dom.results.querySelectorAll('[data-id]');
+  }
+
+  function moveFocus(offset) {
+    var items = resultItems();
+    if (!items.length) return false;
+    var index = -1;
+    each(items, function (item, position) {
+      if (item === document.activeElement) index = position;
+    });
+    if (index === -1) index = offset > 0 ? -1 : 0;
+    var target = Math.min(items.length - 1, Math.max(0, index + offset));
+    var next = items[target];
+    if (!next) return false;
+    next.focus();
+    if (next.scrollIntoView) next.scrollIntoView({ block: 'nearest' });
+    return true;
   }
 
   function trapDrawerFocus(event) {
@@ -1438,6 +1654,19 @@
       }
       return;
     }
+    if (dom.drawerBackdrop.classList.contains('is-open')) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      var fromSearch = event.target === dom.search;
+      if (!fromSearch && isTyping(event.target)) return;
+      if (moveFocus(event.key === 'ArrowDown' ? 1 : -1)) event.preventDefault();
+      return;
+    }
+    if (event.key === 'Enter' && event.target.getAttribute &&
+        event.target.hasAttribute('data-id')) {
+      event.preventDefault();
+      openDrawer(event.target.getAttribute('data-id'), event.target);
+      return;
+    }
     if ((event.key === 'k' || event.key === 'K') && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       dom.search.focus();
@@ -1482,7 +1711,27 @@
 
     dom.activeFilters.addEventListener('click', function (event) {
       var button = closest(event.target, '[data-clear]');
-      if (button) clearFilter(button.getAttribute('data-clear'));
+      if (button) clearFilter(button.getAttribute('data-clear'), button.getAttribute('data-tag'));
+    });
+
+    dom.drawerBody.addEventListener('click', function (event) {
+      var button = closest(event.target, '[data-related]');
+      if (button) openDrawer(button.getAttribute('data-related'), button, true);
+    });
+
+    dom.drawerFooter.addEventListener('click', function (event) {
+      var neighbor = closest(event.target, '[data-neighbor]');
+      if (neighbor) {
+        openNeighbor(Number(neighbor.getAttribute('data-neighbor')));
+        return;
+      }
+      if (closest(event.target, '[data-copy-link]')) {
+        copyText(
+          window.location.origin + window.location.pathname +
+          '?model=' + encodeURIComponent(state.currentId || ''),
+          'Enlace copiado'
+        );
+      }
     });
 
     dom.sidebar.addEventListener('click', function (event) {
@@ -1564,9 +1813,13 @@
     dom.drawerFooter = byId('drawer-footer');
     dom.drawerClose = byId('drawer-close');
 
+    /* Restore the view mode before painting, so the skeleton matches the
+       view the URL asks for. */
+    state.view = readQuery().view === 'cards' ? 'cards' : 'table';
     renderSkeleton();
     renderStats();
     renderStatus();
+    renderThemeIcon();
     syncViewButtons();
     syncSidebarToggle();
     bindEvents();
