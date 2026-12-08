@@ -628,6 +628,24 @@
       '</div>';
   }
 
+  /* Δ between the last and the best value, coloured by whether the model has
+   * drifted away from its best epoch. Green = still at the best, amber =
+   * slightly off (≤ 2 %), red = clearly regressed. */
+  function trendCell(key, last, best) {
+    if (last === null || best === null) return '—';
+    var delta = last - best;
+    var worse = metricDirection(key) === 'min' ? delta > 0 : delta < 0;
+    var relative = best !== 0 ? Math.abs(delta / best) : Math.abs(delta);
+    if (!worse && relative <= 0.02) {
+      return '<span class="metric-trend is-keep">● en el mejor</span>';
+    }
+    if (worse) {
+      return '<span class="metric-trend is-worse">' +
+        (metricDirection(key) === 'min' ? '▲ ' : '▼ ') + esc(formatMetric(key, delta)) + '</span>';
+    }
+    return '<span class="metric-trend is-warn">± ' + esc(formatMetric(key, delta)) + '</span>';
+  }
+
   function trainingMetricsPanel(job) {
     var history = job.result && job.result.history;
     var keys = historyKeys(history);
@@ -659,8 +677,11 @@
         lossSummary.epoch ? 'época ' + lossSummary.epoch : '', lossColor),
     ];
     visibleMetrics.forEach(function (key) {
+      var summary = metricBest(history[key], metricDirection(key));
       tiles.push(metricTile(metricLabel(key), formatMetric(key, latestValue(history[key])),
-        'último valor', colorMap[key]));
+        summary.epoch
+          ? 'mejor ' + formatMetric(key, summary.value) + ' · ép. ' + summary.epoch
+          : 'sin valor', colorMap[key]));
     });
 
     /* Captions sit above each plot, in the same visual language as the catalog
@@ -745,12 +766,14 @@
       : '';
     var tableRows = visible.map(function (key) {
       var summary = metricBest(history[key], metricDirection(key));
+      var last = latestValue(history[key]);
       return '<tr>' +
         '<td><span class="training-metric-dot" style="background: var(--db-' +
           esc(colorMap[key] || 'blue') + ')"></span>' + esc(metricLabel(key)) + '</td>' +
-        '<td>' + esc(formatMetric(key, latestValue(history[key]))) + '</td>' +
+        '<td>' + esc(formatMetric(key, last)) + '</td>' +
         '<td>' + esc(formatMetric(key, summary.value)) + '</td>' +
         '<td>' + (summary.epoch ? esc(summary.epoch) : '—') + '</td>' +
+        '<td>' + trendCell(key, last, summary.value) + '</td>' +
         '</tr>';
     }).join('');
     var viewSwitch = hasValidation
@@ -768,7 +791,13 @@
       '<div class="panel-header">' +
         '<h2 class="panel-title"><span class="panel-icon" aria-hidden="true">◔</span>' +
         'Monitor de entrenamiento</h2>' +
-        '<div class="panel-actions">' + viewSwitch +
+        '<div class="panel-actions">' +
+          '<button class="btn btn-secondary btn-sm" type="button"' +
+            ' data-action="export-history-csv">Descargar CSV</button>' +
+          viewSwitch +
+          (job.status === 'running' || job.status === 'pending'
+            ? '<span class="training-metrics-badge training-live-badge"><span class="dot"></span>En curso</span>'
+            : '') +
           '<span class="training-metrics-badge">' + esc(epochs) + ' épocas</span>' +
         '</div>' +
       '</div>' +
@@ -779,7 +808,7 @@
         kappaNote +
         '<div class="training-metric-table-wrap">' +
           '<table class="training-metric-table">' +
-            '<thead><tr><th>Métrica</th><th>Último</th><th>Mejor</th><th>Época</th></tr></thead>' +
+            '<thead><tr><th>Métrica</th><th>Último</th><th>Mejor</th><th>Época</th><th>Tendencia</th></tr></thead>' +
             '<tbody>' + tableRows + '</tbody>' +
           '</table>' +
         '</div>' +
@@ -832,11 +861,30 @@
     var mean = cv.mean;
     var std = cv.std;
     var seedText = cv.seed === null || cv.seed === undefined ? '—' : cv.seed;
+    /* Bars are normalised between the worst and the best fold, which flatters
+     * a small spread. A dashed marker at the mean position plus the actual
+     * min–max range in the header keep the visual honest. */
+    var okValues = data.scores.filter(function (item) { return item.ok; }).map(function (item) { return item.value; });
+    var meanRatio = null;
+    if (okValues.length && mean !== null && mean !== undefined) {
+      var rangeMin = Math.min.apply(null, okValues);
+      var rangeMax = Math.max.apply(null, okValues);
+      var rangeSpan = rangeMax - rangeMin;
+      if (rangeSpan > 0) {
+        var relativeMean = cv.mode !== 'max' ? (rangeMax - mean) / rangeSpan : (mean - rangeMin) / rangeSpan;
+        meanRatio = 8 + 92 * relativeMean;
+      } else {
+        meanRatio = 50;
+      }
+    }
     var bars = data.scores.map(function (item) {
       return '<div class="cv-score-row' + (item.fold === best ? ' is-best' : '') + '">' +
         '<span class="cv-score-label">Fold #' + esc(item.fold) + '</span>' +
         '<div class="cv-score-track"><div class="cv-score-fill" style="width:' +
-          (item.ok ? item.width : 0) + '%"></div></div>' +
+          (item.ok ? item.width : 0) + '%"></div>' +
+          (meanRatio === null ? '' : '<span class="cv-mean-marker" style="left:' +
+            meanRatio.toFixed(1) + '%"></span>') +
+        '</div>' +
         '<span class="cv-score-value">' +
           esc(item.ok ? formatMetric(metric, item.value) : '—') + '</span>' +
         '</div>';
@@ -900,6 +948,13 @@
               '<span class="training-chart-stat">media <b>' +
                 esc(mean === null || mean === undefined ? '—' : formatMetric(metric, mean)) +
               '</b></span>' +
+              (okValues.length
+                ? '<span class="training-chart-sep">·</span>' +
+                  '<span class="training-chart-stat">rango <b>' +
+                    esc(formatMetric(metric, Math.min.apply(null, okValues))) + ' – ' +
+                    esc(formatMetric(metric, Math.max.apply(null, okValues))) +
+                  '</b></span>'
+                : '') +
             '</span>' +
           '</div>' +
           '<div class="cv-score-list">' + bars + '</div>' +
@@ -916,6 +971,10 @@
         'solo aporta su puntuación.</p>' +
       '</div></section>';
   }
+
+  /* Container id + series + view + epoch count → skip identical redraws while
+   * polling a running job (the history only changes once per epoch). */
+  var lastChartSignatures = {};
 
   function renderTrainingChart(job) {
     var history = job.result && job.result.history;
@@ -992,6 +1051,11 @@
       options = options || {};
       var container = dom.detail.querySelector('#' + containerId);
       if (!container || !seriesKeys.length) return;
+      /* Polling redraws the detail every two seconds; skip the SVG rebuild
+       * when the visible series, view and epoch count are unchanged. */
+      var signature = containerId + '|' + view + '|' + seriesKeys.join(',') + '|' + epochs;
+      if (lastChartSignatures[signature] === signature && container.firstElementChild) return;
+      lastChartSignatures[signature] = signature;
       var allPercent = seriesKeys.every(percentSeries);
       var peak = 0;
       seriesKeys.forEach(function (key) {
@@ -1022,12 +1086,52 @@
           : function (value) { return window.LMCharts.fmtCompact(value); },
         formatValue: function (value) { return window.LMCharts.fmtNumber(value, 4); },
         emptyText: 'La curva se mostrará cuando el job avance.',
-        ariaLabel: ariaLabel
+        ariaLabel: ariaLabel,
+        logScale: options.logScale === true,
+        annotations: options.annotations || null
       });
     }
 
+    /* Mark the best epoch of the summary loss on the loss chart, and the epoch
+     * where an early-stopping target was first reached (if any). */
+    var lossAnnotations = [];
+    var annotationKey = lossKeys.indexOf('val_loss') >= 0 ? 'val_loss' : (lossKeys[0] || null);
+    if (annotationKey && history[annotationKey]) {
+      var bestLoss = metricBest(history[annotationKey], metricDirection(annotationKey));
+      if (bestLoss.epoch) {
+        lossAnnotations.push({
+          index: bestLoss.epoch - 1,
+          value: bestLoss.value,
+          color: 'var(--db-green)',
+          label: 'mejor ép. ' + bestLoss.epoch
+        });
+      }
+    }
+    var control = job.control || {};
+    if (control.metric && control.value !== null && control.value !== undefined &&
+        history[control.metric]) {
+      var target = Number(control.value);
+      var direction = metricDirection(control.metric);
+      for (var hitIndex = 0; hitIndex < history[control.metric].length; hitIndex += 1) {
+        var hitValue = Number(history[control.metric][hitIndex]);
+        if (!isFinite(hitValue)) continue;
+        var reached = direction === 'min' ? hitValue <= target : hitValue >= target;
+        if (reached) {
+          lossAnnotations.push({
+            index: hitIndex,
+            value: hitValue,
+            color: 'var(--db-amber)',
+            label: 'objetivo ép. ' + (hitIndex + 1)
+          });
+          break;
+        }
+      }
+    }
+
     draw('training-loss-chart', lossKeys, 'Pérdida por época',
-      'Evolución de la pérdida por época', { aspectRatio: 0.48, maxHeight: 300 });
+      'Evolución de la pérdida por época',
+      { aspectRatio: 0.48, maxHeight: 300, logScale: lossKeys.length > 0,
+        annotations: lossAnnotations });
     draw('training-metrics-chart', metricKeys, 'Métricas por época',
       'Evolución de las métricas por época', { aspectRatio: 0.52, maxHeight: 300 });
   }
@@ -1060,6 +1164,40 @@
       try { window.localStorage.setItem('lm-training-metric-view', view); } catch (error) { /* optional */ }
       refreshMetricsPanel();
     });
+  }
+
+  /* Download the per-epoch training history as a CSV (one row per epoch, one
+   * column per metric). Built client-side from the JSON the API already
+   * returns, so no new endpoint is needed. */
+  function exportHistoryCsv(job) {
+    var history = (job && job.result && job.result.history) || {};
+    var keys = historyKeys(history);
+    if (!keys.length) {
+      toast('El historial está vacío', true);
+      return;
+    }
+    var epochs = keys.reduce(function (maximum, key) {
+      return Math.max(maximum, history[key].length);
+    }, 0);
+    var lines = ['epoch,' + keys.join(',')];
+    for (var epoch = 0; epoch < epochs; epoch += 1) {
+      var row = [epoch + 1];
+      keys.forEach(function (key) {
+        var value = history[key][epoch];
+        row.push(value === null || value === undefined ? '' : Number(value));
+      });
+      lines.push(row.join(','));
+    }
+    var blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    var url = window.URL.createObjectURL(blob);
+    var link = document.createElement('a');
+    link.href = url;
+    link.download = 'training-history-' + ((job && job.job_id) || 'job') + '.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(function () { window.URL.revokeObjectURL(url); }, 1000);
+    toast('Historial descargado (' + epochs + ' épocas)', false);
   }
 
   function seriesFmt(value, digits) {
@@ -1717,7 +1855,10 @@
         '</section>';
     }
 
-    var metricsPanel = job.status === 'succeeded' ? trainingMetricsPanel(job) : '';
+    /* The monitor also renders while the job runs: the poll loop feeds it a
+     * growing history, so the curves update live every couple of seconds. */
+    var monitorable = job.status === 'succeeded' || job.status === 'running' || job.status === 'pending';
+    var metricsPanel = monitorable ? trainingMetricsPanel(job) : '';
     var cvPanel = job.status === 'succeeded' ? crossValidationPanel(job) : '';
     var seriesPanel = job.status === 'succeeded' ? seriesAnalysisPanel(job) : '';
 
@@ -1783,7 +1924,7 @@
       '<a class="link-back" href="/training">← Todos los jobs</a>';
 
     dom.detail.innerHTML = backLink + header + metaGrid + errorBox + resultPanel +
-      cvPanel + metricsPanel + seriesPanel + artifactPanel + logPanel;
+      metricsPanel + cvPanel + seriesPanel + artifactPanel + logPanel;
     wireDetailActions(job);
     bindSeriesActions(job);
     renderTrainingChart(job);
@@ -1813,6 +1954,10 @@
     if (cancel) cancel.addEventListener('click', function () {
       confirmCallback = function () { return cancelJob(job.job_id); };
       openConfirm('Cancelar job', 'El job en cola se cancelará y no llegará a ejecutarse.');
+    });
+    var csvButton = dom.detail.querySelector('[data-action="export-history-csv"]');
+    if (csvButton) csvButton.addEventListener('click', function () {
+      exportHistoryCsv(state.job);
     });
     var del = dom.detail.querySelector('[data-action="detail-delete"]');
     if (del) del.addEventListener('click', function () {

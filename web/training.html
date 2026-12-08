@@ -203,6 +203,34 @@
     letter-spacing: .02em;
     white-space: nowrap;
   }
+  .training-live-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--db-amber);
+    border-color: var(--db-amber);
+  }
+  .training-live-badge .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--db-amber);
+    animation: lm-live-pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes lm-live-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.8); }
+  }
+  /* Trend column in the summary table. */
+  .metric-trend {
+    font-family: var(--db-mono);
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .metric-trend.is-keep { color: var(--db-green); }
+  .metric-trend.is-warn { color: var(--db-amber); }
+  .metric-trend.is-worse { color: var(--db-lava-strong, #d64545); }
   .metric-view-switch {
     display: inline-flex;
     gap: 2px;
@@ -349,10 +377,20 @@
   .cv-score-label { color: var(--db-muted); font-size: 11px; font-weight: 600; }
   .cv-score-row.is-best .cv-score-label { color: var(--db-ink); }
   .cv-score-track {
+    position: relative;
     height: 8px;
     overflow: hidden;
     border-radius: 999px;
     background: var(--db-line-soft);
+  }
+  /* Dashed rule at the mean score position across every fold track. */
+  .cv-mean-marker {
+    position: absolute;
+    top: -1px;
+    bottom: -1px;
+    width: 0;
+    border-left: 2px dashed var(--db-muted);
+    opacity: 0.7;
   }
   .cv-score-fill {
     height: 100%;

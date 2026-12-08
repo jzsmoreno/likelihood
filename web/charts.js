@@ -450,6 +450,31 @@
       xAxisTitle: spec.xAxisTitle,
       maxXTicks: spec.maxXTicks
     };
+    /* Log scale for exponentially decaying data (loss curves): the axis runs
+     * over log10 decades so the late-stage tail stays readable. The tick
+     * values stay evenly spaced in log space and the caller's formatAxis sees
+     * the real (un-logged) values through this wrapper. */
+    if (spec.logScale === true && minValue >= 0 && maxValue > 0) {
+      var positiveMin = Infinity;
+      points.forEach(function (point) {
+        series.forEach(function (entry) {
+          if (!hasValue(point[entry.key])) return;
+          var value = Number(point[entry.key]);
+          if (value > 0 && value < positiveMin) positiveMin = value;
+        });
+      });
+      if (isFinite(positiveMin) && positiveMin > 0 && maxValue > positiveMin * 1.001) {
+        var logMin = Math.floor(Math.log(positiveMin) / Math.LN10);
+        var logMax = Math.max(logMin + 1, Math.ceil(Math.log(maxValue * 1.08) / Math.LN10));
+        scaleSpec.logScale = true;
+        scaleSpec.minValue = logMin;
+        scaleSpec.maxValue = logMax;
+        scaleSpec.range = logMax - logMin;
+        scaleSpec.formatAxis = function (value) {
+          return (spec.formatAxis || fmtCompact)(Math.pow(10, value));
+        };
+      }
+    }
     var background = svg('g', {});
     axes(background, scaleSpec, geometry);
     node.appendChild(background);
@@ -459,8 +484,13 @@
     }
 
     function yAt(value) {
+      var numeric = Number(value);
+      if (scaleSpec.logScale) {
+        if (!isFinite(numeric) || numeric <= 0) return geometry.top + geometry.height;
+        numeric = Math.log(numeric) / Math.LN10;
+      }
       return geometry.top + geometry.height -
-        (geometry.height * (Number(value) - scaleSpec.minValue) / scaleSpec.range);
+        (geometry.height * (numeric - scaleSpec.minValue) / scaleSpec.range);
     }
 
     var order = points.map(function (point, index) {
@@ -536,6 +566,53 @@
             break;
           }
         }
+      }
+    });
+    /* Vertical annotations (best epoch, early-stopping target, …): a dashed
+     * rule at the epoch plus a dot where the annotated series sits, and a
+     * small label above the line. */
+    (spec.annotations || []).forEach(function (annotation) {
+      if (!annotation || annotation.index === null || annotation.index === undefined) return;
+      var index = Math.max(0, Math.min(points.length - 1, Number(annotation.index)));
+      var x = xAt(index);
+      var stroke = annotation.color || 'var(--db-green)';
+      markerGroup.appendChild(svg('line', {
+        x1: fmtCoord(x),
+        x2: fmtCoord(x),
+        y1: geometry.top,
+        y2: geometry.top + geometry.height,
+        stroke: stroke,
+        'stroke-width': 1,
+        'stroke-dasharray': '4 4',
+        opacity: 0.75
+      }));
+      if (annotation.value !== null && annotation.value !== undefined && isFinite(Number(annotation.value))) {
+        markerGroup.appendChild(svg('circle', {
+          cx: fmtCoord(x),
+          cy: fmtCoord(yAt(annotation.value)),
+          r: 3.4,
+          fill: stroke,
+          stroke: colors.surface,
+          'stroke-width': 1.5
+        }));
+      }
+      if (annotation.label) {
+        var anchor = x > geometry.left + geometry.width * 0.8 ? 'end' : 'start';
+        var text = svg('text', {
+          x: fmtCoord(x + (anchor === 'start' ? 5 : -5)),
+          y: geometry.top + 11,
+          'class': 'lm-annotation-label',
+          'text-anchor': anchor,
+          fill: stroke,
+          stroke: colors.surface,
+          'stroke-width': 3,
+          'paint-order': 'stroke',
+          'stroke-linejoin': 'round',
+          'font-size': 10,
+          'font-weight': 700
+        });
+        text.textContent = annotation.label;
+        markerGroup.appendChild(text);
       }
     });
     markerList.forEach(function (marker) {
